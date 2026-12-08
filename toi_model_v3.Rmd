@@ -1,0 +1,188 @@
+---
+title: "Predicting NHL Ice Time Before Puck Drop: v3 Model"
+author: "Emma Matthews"
+output: html_document
+---
+
+```{r}
+library(tidyverse)
+library(rsample)
+```
+
+## Data
+
+```{r}
+sk = list.files("data/skaters", pattern = "\\.csv$", full.names = TRUE)%>%
+  read_csv()
+# every season's MoneyPuck skater summary, one file per season
+
+bios = read_csv("data/allPlayersLookup.csv")%>%
+  select(playerId, birthDate)
+# birth dates from MoneyPuck's player bios, used for age
+```
+
+```{r}
+toi = sk%>%
+  filter(situation == "all")%>%
+  group_by(playerId, season)%>%
+  summarise(name = first(name),
+            position = first(position),
+            team = last(team),
+            gp = max(games_played),
+            toi_min = sum(icetime)/60,
+            .groups = "drop")%>%
+  # one row per player-season, icetime is in seconds so /60 turns it into minutes
+  mutate(toi_gp = toi_min/gp,
+         pos_group = if_else(position == "D", "D", "F"))
+# toi_gp is minutes per game, what the model predicts
+
+toi_reg = toi%>%
+  filter(gp >= 20)
+# past seasons only count with 20+ games, fewer is mostly noise
+```
+
+```{r}
+perf = sk%>%
+  filter(situation %in% c("all", "5on4", "4on5"))%>%
+  group_by(playerId, season, situation)%>%
+  summarise(gp = max(games_played),
+            ice = sum(icetime)/60,
+            game_score = sum(gameScore),
+            .groups = "drop")%>%
+  pivot_wider(id_cols = c(playerId, season), names_from = situation,
+              values_from = c(gp, ice, game_score))%>%
+  # one column per situation so PP and PK minutes sit side by side
+  transmute(playerId, season,
+            gs_gp = game_score_all/gp_all,
+            pp_gp = coalesce(ice_5on4/gp_all, 0),
+            pk_gp = coalesce(ice_4on5/gp_all, 0))
+# game score per game, and power play and penalty kill minutes per game (0 if he never played them)
+```
+
+## Building each player's history
+
+```{r}
+make_history = function(t, min_gp_target = 20) {
+  toi_reg%>%
+    filter(season %in% (t-3):(t-1))%>%
+    mutate(lag = paste0("last", t-season))%>%
+    # last1 = last season, last2 = two seasons ago, last3 = three ago
+    select(playerId, lag, toi_gp)%>%
+    pivot_wider(names_from = lag, values_from = toi_gp)%>%
+    inner_join(toi%>%
+                 filter(season == t, gp >= min_gp_target)%>%
+                 select(playerId, name, team, pos_group, gp_t = gp, actual = toi_gp),
+               by = "playerId")%>%
+    filter(!is.na(last1))%>%
+    # needs a full season last year to be predicted
+    mutate(last2 = coalesce(last2, last1),
+           last3 = coalesce(last3, last2))
+  # fills a missing earlier season with the next most recent one
+}
+
+make_history_perf = function(t, min_gp_target = 20) {
+  make_history(t, min_gp_target)%>%
+    left_join(perf%>%
+                filter(season == t-1)%>%
+                select(-season),
+              by = "playerId")%>%
+    # last season's performance and special teams minutes
+    left_join(toi%>%
+                filter(season == t-1)%>%
+                select(playerId, team_last = team),
+              by = "playerId")%>%
+    mutate(new_team = as.integer(team != team_last))%>%
+    # 1 if he's on a new team
+    left_join(bios, by = "playerId")%>%
+    mutate(age = as.numeric(as.Date(paste0(t, "-10-01"))-birthDate)/365.25,
+           age_group = cut(age, c(0, 24, 30, 34, 99), right = FALSE,
+                           labels = c("23 and under", "24-29", "30-33", "34+")),
+           age_group = coalesce(age_group, factor("24-29", levels = levels(age_group))),
+           age_group = relevel(age_group, ref = "24-29"))
+  # age on Oct 1, missing birth dates go in the most common group, 24-29 is the comparison group
+}
+```
+
+## Rolling test: baseline, v1, v2, v3
+
+```{r}
+splits = rolling_origin(tibble(season = 2018:2025), initial = 2, assess = 1, cumulative = TRUE)
+# train on every earlier season, test on the next one, first test season is 2020-21
+
+season_results = map_dfr(splits$splits, function(s) {
+  train = map_dfr(analysis(s)$season, make_history_perf)
+  test = make_history_perf(assessment(s)$season)
+
+  m_v1 = lm(actual ~ last1+last2+last3+pos_group, data = train)
+  m_v2 = lm(actual ~ last1+last2+last3+pos_group+gs_gp+pp_gp+pk_gp, data = train)
+  m_v3 = lm(actual ~ last1+last2+last3+pos_group+gs_gp+pp_gp+pk_gp+
+              new_team+new_team:last1+age_group, data = train)
+  # v1: last 3 seasons + position, v2: + game score and PP/PK, v3: + team change and age
+
+  test%>%
+    mutate(baseline = last1,
+           v1 = predict(m_v1, newdata = test),
+           v2 = predict(m_v2, newdata = test),
+           v3 = predict(m_v3, newdata = test))%>%
+    pivot_longer(c(baseline, v1, v2, v3), names_to = "model", values_to = "pred")%>%
+    group_by(season = assessment(s)$season, model)%>%
+    summarise(rmse = sqrt(mean((pred-actual)^2)),
+              mae = mean(abs(pred-actual)),
+              within_2 = mean(abs(pred-actual) <= 2),
+              .groups = "drop")
+  # typical miss, average miss, and share within 2 minutes
+})
+
+season_results%>%
+  group_by(model)%>%
+  summarise(across(c(rmse, mae, within_2), mean))
+# averages across the six test seasons
+```
+
+## Final v3 model
+
+```{r}
+train_v3 = map_dfr(2018:2025, make_history_perf)
+m_toi_v3 = lm(actual ~ last1+last2+last3+pos_group+gs_gp+pp_gp+pk_gp+
+                new_team+new_team:last1+age_group, data = train_v3)
+summary(m_toi_v3)
+# trained on every full season through 2025-26
+```
+
+## Game-day predictions
+
+```{r}
+d_share = sk%>%
+  filter(situation == "all", season %in% 2023:2025)%>%
+  summarise(d_share = sum(icetime[position == "D"])/sum(icetime))%>%
+  pull(d_share)
+# share of skater minutes that go to defensemen, about 39%
+
+current = make_history_perf(2026, min_gp_target = 1)
+
+tbl_model = current%>%
+  filter(team == "TBL")%>%
+  mutate(pred_tonight = 0.5*predict(m_toi_v3, newdata = .)+0.5*actual)%>%
+  select(name, pos_group, pred_tonight)
+# half model, half his average so far this season
+
+tbl_extra = toi%>%
+  filter(season == 2026, team == "TBL", !name %in% tbl_model$name)%>%
+  select(name, pos_group, pred_tonight = toi_gp)
+# players the model can't predict get their season average alone
+
+dressed = c("Jake Guentzel", "Brayden Point", "Nikita Kucherov", "Brandon Hagel", "Anthony Cirelli",
+            "Gage Goncalves", "Ilya Mikheyev", "Zemgus Girgensons", "Pontus Holmberg", "Jeffrey Viel",
+            "Conor Geekie", "J.J. Moser", "Max Crozier", "Ryan McDonagh", "Erik Cernak",
+            "Victor Hedman", "John Carlson", "Charle-Edouard D'Astous")
+# tonight's 18 skaters
+
+tbl_final = bind_rows(tbl_model, tbl_extra)%>%
+  filter(name %in% dressed)%>%
+  group_by(pos_group)%>%
+  mutate(pred_adj = pred_tonight/sum(pred_tonight)*if_else(pos_group == "D", d_share*300, (1-d_share)*300))%>%
+  ungroup()%>%
+  arrange(desc(pred_adj))
+# scales D to about 39% of 300 regulation minutes and F to the rest
+tbl_final
+```
